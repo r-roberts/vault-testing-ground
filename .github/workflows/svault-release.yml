@@ -1,0 +1,141 @@
+name: Create Asset Releases
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'vault/skills/**'
+      - 'vault/mcp-servers/**'
+      - 'vault/commands/**'
+      - 'vault/agents/**'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect and release changed assets
+        working-directory: vault
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Skip on the initial commit where HEAD~1 doesn't exist
+          if ! git rev-parse --verify HEAD~1 > /dev/null 2>&1; then
+            echo "Initial commit — no previous state to diff against, skipping."
+            exit 0
+          fi
+          # git diff --relative restricts output to the working directory
+          changed=$(git diff --name-only HEAD~1 HEAD --relative)
+
+          for dir in skills mcp-servers commands agents; do
+            type_label=""
+            case "$dir" in
+              skills) type_label="skill" ;;
+              mcp-servers) type_label="mcp" ;;
+              commands) type_label="command" ;;
+              agents) type_label="agent" ;;
+            esac
+
+            asset_names=$(echo "$changed" | grep "^${dir}/" | cut -d'/' -f2 | sort -u)
+
+            for name in $asset_names; do
+              asset_dir="${dir}/${name}"
+              [ -d "$asset_dir" ] || continue
+              [ -f "$asset_dir/metadata.yaml" ] || continue
+
+              version=$(grep '^latest:' "$asset_dir/versions.yaml" | awk '{print $2}' | tr -d '"')
+              [ -z "$version" ] && continue
+
+              tag="${type_label}/${name}/v${version}"
+
+              if gh release view "$tag" > /dev/null 2>&1; then
+                echo "Release $tag already exists, skipping"
+                continue
+              fi
+
+              body=$(yq -o=json '.' "${asset_dir}/metadata.yaml")
+
+              tarball="${name}-v${version}.tar.gz"
+              tar czf "$tarball" -C "$asset_dir" --exclude='versions.yaml' .
+
+              gh release create "$tag" "$tarball" \
+                --title "${type_label}: ${name} v${version}" \
+                --notes "$body"
+
+              echo "Created release: $tag"
+              rm -f "$tarball"
+            done
+          done
+
+      - name: Generate asset index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Generating asset index..."
+
+          # Fetch all releases with bodies via GitHub API
+          releases=$(gh api repos/${{ github.repository }}/releases --paginate)
+
+          # Build the index using jq
+          index=$(echo "$releases" | jq -r '
+            [.[] | select(.tag_name | test("^(skill|mcp|command|agent)/[^/]+/v[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+            | group_by(.tag_name | split("/")[0:2] | join("/"))
+            | map(
+                sort_by(
+                  .tag_name | split("/v")[1] | split(".") | map(tonumber)
+                )
+                | {
+                    name: .[0].tag_name | split("/")[1],
+                    type: .[0].tag_name | split("/")[0],
+                    latest: .[-1].tag_name | split("/v")[1],
+                    versions: [.[].tag_name | split("/v")[1]],
+                    body: (.[-1].body // "{}")
+                  }
+              )
+            | map(
+                . as $entry |
+                ($entry.body | try fromjson catch {}) as $meta |
+                {
+                  name: $entry.name,
+                  type: $entry.type,
+                  latest: $entry.latest,
+                  versions: $entry.versions,
+                  description: ($meta.description // ""),
+                  author: ($meta.author // "")
+                }
+                + if $entry.type == "mcp" then
+                    (
+                      {}
+                      + (if $meta.transport then {transport: $meta.transport} else {} end)
+                      + (if $meta.command then {command: $meta.command} else {} end)
+                      + (if $meta.args then {args: $meta.args} else {} end)
+                      + (if $meta.env then {env: $meta.env} else {} end)
+                      + (if $meta.url then {url: $meta.url} else {} end)
+                      + (if $meta.headers then {headers: $meta.headers} else {} end)
+                    )
+                  else {} end
+              )
+          ')
+
+          # Build the final index.json
+          now=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+          echo "$index" | jq --arg now "$now" '{version: "1", generatedAt: $now, assets: .}' > index.json
+
+          asset_count=$(jq '.assets | length' index.json)
+          echo "Index contains $asset_count asset(s)"
+
+          # Delete old index release (ignore errors if it doesn't exist)
+          gh release delete sigao-ai-vault/index --yes 2>/dev/null || true
+
+          # Create new index release
+          gh release create sigao-ai-vault/index index.json \
+            --title "svault: asset index" \
+            --notes "Auto-generated asset index"
+
+          echo "Published asset index"
+          rm -f index.json
