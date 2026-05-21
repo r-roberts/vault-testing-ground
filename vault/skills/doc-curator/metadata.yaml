@@ -1,0 +1,5 @@
+name: doc-curator
+type: skill
+version: 1.0.0
+description: Reviews existing documentation for freshness, accuracy, and style compliance.
+author: rich.roberts@sigao.io
