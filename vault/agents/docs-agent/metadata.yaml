@@ -1,0 +1,5 @@
+name: docs-agent
+type: agent
+version: 1.0.0
+description: Does doc stuff
+author: rich.roberts@sigao.io
